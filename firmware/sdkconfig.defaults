@@ -1,0 +1,34 @@
+
+
+# Target
+CONFIG_IDF_TARGET="esp32c3"
+
+# Console over USB Serial/JTAG (frees UART0 = GPIO20/21)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_UART_DEFAULT=n
+
+# CPU frequency
+CONFIG_ESP32C3_DEFAULT_CPU_FREQ_160=y
+
+# FreeRTOS tick rate
+CONFIG_FREERTOS_HZ=1000
+
+# Flash mode - some Super Mini boards do not support QIO reliably
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+
+# Flash size
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# LWIP core locking for better socket throughput under multi-task access
+CONFIG_LWIP_TCPIP_CORE_LOCKING=y
+
+# mDNS
+CONFIG_MDNS_MAX_SERVICES=4
+
+# Increase default main task stack a bit (wifi_time_init does blocking waits)
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+
+# SNTP
+CONFIG_LWIP_SNTP=y
+CONFIG_LWIP_SNTP_MAX_SERVERS=5
+
