@@ -378,6 +378,12 @@ class RelayServer:
         #   False = 设备已确认在线（收到 meta/数据），按 IDLE_REPROBE_INTERVAL_S 长间隔再确认。
         # 设备空闲时不主动发报文，故不能以短周期持续注册，否则形成稳态刷屏。
         self.awaiting_register_ack = False
+        # 是否已就"设备失联"打印过 No response 日志。
+        # 用于区分空闲保活的成功回应（静默）与离线后的恢复回应（打印）：
+        # 仅当本标志为真（即经历过失联探测）时，恢复 meta 才视为有意义而打印；
+        # 空闲保活直接成功的 meta 因 next_page 不变且本标志为假而被静默，避免刷屏。
+        # 该标志仅在主循环线程读写，无锁竞争。
+        self._reconnect_logged = False
 
     # ───────────────────────── ESP32 通信 ─────────────────────────
 
@@ -867,14 +873,31 @@ class RelayServer:
     # ───────────────────────── Meta ─────────────────────────
 
     def _apply_meta(self, meta: dict):
+        meaningful = False
         with self.lock:
+            old_meta = self.meta
+            old_np = old_meta.get("next_page") if isinstance(old_meta, dict) else None
+            new_np = meta.get("next_page")
             self.meta = meta
             self.session_id = meta.get("session_id")
             if "next_page" in meta:
                 self.expected_page = int(meta["next_page"])
                 self.pending_pages.clear()
                 self._await_stream_sync = False
-        log.info("Meta: %s", json.dumps(meta, ensure_ascii=False))
+            # 仅"有意义"的 meta 才打印，避免空闲保活回应的 meta 刷屏：
+            #   首次握手 / 录制中(start·stop 触发) / next_page 变化
+            #   (capture 推进或设备重启归零) / 刚从离线探测恢复。
+            # 空闲保活的成功回应 next_page 不变且非录制、非恢复，故静默。
+            meaningful = (
+                old_meta is None
+                or self.recording
+                or new_np != old_np
+                or self._reconnect_logged
+            )
+            if meaningful:
+                self._reconnect_logged = False
+        if meaningful:
+            log.info("Meta: %s", json.dumps(meta, ensure_ascii=False))
 
     # ───────────────────────── 主循环 ─────────────────────────
 
@@ -930,8 +953,12 @@ class RelayServer:
                             "No response for %.1fs, re-registering ESP32",
                             now - self.last_any_response,
                         )
+                        # 已确认设备失联：其后的恢复 meta 需打印，故置位。
+                        self._reconnect_logged = True
                         self.send_register()
                 elif now - self.last_register_sent > IDLE_REPROBE_INTERVAL_S:
+                    # 空闲保活探测：若直接成功，其 meta 应静默，故清零。
+                    self._reconnect_logged = False
                     self.send_register()
                     self.awaiting_register_ack = True
 
