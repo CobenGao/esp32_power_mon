@@ -132,8 +132,8 @@
 
 /* ───────────────────────── LED ───────────────────────── */
 #define LED_GPIO           GPIO_NUM_8
-#define LED_ACTIVE_LEVEL   1
-#define LED_INACTIVE_LEVEL 0
+#define LED_ACTIVE_LEVEL   0
+#define LED_INACTIVE_LEVEL 1
 
 /* ───────────────────────── 协议结构体 ───────────────────────── */
 typedef struct __attribute__((packed)) {

@@ -1,23 +1,21 @@
-
 #!/usr/bin/env python3
 """
 pc_relay.py — PC-side UDP relay.
-
 Receives the ESP32 telemetry stream, persists it to disk on start/stop,
 and exposes an HTTP control endpoint for remote (SSH-tunneled) triggering.
 Standard library only, Python 3.10+.
-
 Timestamp encoding:
     sample_timestamp_us = base_abs_time_us + delta_time_10us * 10
-
 SPDX-License-Identifier: MIT
 Copyright (c) 2026 Gaobin. See LICENSE for details.
 """
+
 import argparse
 import csv
 import gzip
 import json
 import logging
+import os
 import socket
 import struct
 import subprocess
@@ -32,9 +30,11 @@ from urllib.parse import urlparse
 log = logging.getLogger("pc_relay")
 
 # ───────────────────────── 协议常量 ─────────────────────────
+
 MAGIC_DATA = 0xAA
 MAGIC_CTRL = 0xBB
 MAGIC_REGISTER = 0xCC
+
 CMD_ACK = 0x01
 CMD_NACK = 0x02
 CMD_STOP = 0x03
@@ -67,12 +67,26 @@ CSV_FIELDS = [
 MONOTONIC_BASE_THRESHOLD_US = 1_000_000_000_000
 
 # ───────────────────────── 采集窗口保护 ─────────────────────────
+
 # 显式 capture start 时允许少量时钟偏差。
 CAPTURE_PRE_ROLL_US = 2_000_000
 # 显式 capture end 后允许少量收尾样本。
 CAPTURE_POST_ROLL_US = 2_000_000
 # 无显式 capture start 时，拒绝早于当前 trace 文件 30s 以上的旧缓冲样本。
 STALE_PAST_LIMIT_US = 30_000_000
+
+# ───────────────────────── 重连策略 ─────────────────────────
+
+# 疑似离线时的快速重试间隔：发出 register 后设备未回应（awaiting_register_ack），
+# 按此间隔补发 register 探测，直至设备回 meta。
+# ESP32 侧 REGISTER_TIMEOUT_MS=60s，此处远小于该值以确保会话不过期。
+RE_REGISTER_INTERVAL_S = 5.0
+# 设备已确认在线后的空闲再确认间隔：
+# 设备空闲时不主动发任何报文（仅在收到 register/CTRL 时回 meta），
+# 若以 RE_REGISTER_INTERVAL_S 为周期持续注册，会形成"注册→meta→注册"稳态刷屏。
+# 改为长间隔再确认，既保活会话（< 设备 60s 超时）、保留离线自动探测/恢复能力，
+# 又避免空闲刷屏。须 < 设备侧 REGISTER_TIMEOUT_MS。
+IDLE_REPROBE_INTERVAL_S = 30.0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -82,6 +96,8 @@ log = logging.getLogger("pc_relay")
 
 
 # ───────────────────────── 基础函数 ─────────────────────────
+
+
 def parse_header(data: bytes):
     """TelemetryHeader_t:
         uint8  magic
@@ -122,7 +138,158 @@ def resolve_esp32_host(hostname: str, retries: int = 10, delay_s: float = 2.0) -
     return None
 
 
+# ───────────────────────── SSH 反向隧道 ─────────────────────────
+
+# 反向隧道使服务器侧 127.0.0.1:<port> 映射到本机 127.0.0.1:<port>，
+# 服务器据此经 http://127.0.0.1:<port> 远程触发本机采集。
+# 隧道生命周期绑定本进程：启动时建立并端到端验证，退出时 terminate；
+# 以 CREATE_NO_WINDOW 隐藏运行，不另开窗口、不污染本控制台，
+# 故 Ctrl+C 后无残留进程、方向键亦不受影响。
+#
+# 与 ~/.ssh/config 的兼容约定（重要）：
+#   - 隧道连接 start() 不清除继承转发，故 config 中的 RemoteForward
+#     （如 2222 -> 内网:8022）会与命令行 -R <port> 叠加共存，得以保留。
+#   - 因 config 可能带 RemoteForward，其目标端口若已被占用会绑定失败；
+#     故 start() 必须用 ExitOnForwardFailure=no，否则该失败会误杀整条
+#     隧道（连 -R <port> 一并丢失）。<port> 的可用性改由 health() 兜底。
+#   - 一次性命令 _ssh() 不需要任何转发，用 ClearAllForwardings=yes
+#     清除继承的 RemoteForward，避免短连接去抢 config 的转发端口。
+class SshTunnel:
+    def __init__(self, host: str, port: int):
+        self.host = host
+        self.port = port
+        self.proc = None
+
+    @staticmethod
+    def _no_window_flag():
+        # Windows 下阻止 ssh 分配/共享控制台，避免污染本窗口与方向键异常。
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+    def _ssh(self, remote_cmd: str, timeout: float) -> str:
+        """执行一条远端命令，返回 stdout 文本；任何失败均返回空串。
+        ClearAllForwardings 仅清除 config 继承的转发（本命令行无 -R/-L，
+        故不会误伤自有转发），使健康检查/端口释放不抢占 config 的端口。
+        """
+        try:
+            r = subprocess.run(
+                [
+                    "ssh",
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=5",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", "ClearAllForwardings=yes",
+                    self.host,
+                    remote_cmd,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                creationflags=self._no_window_flag(),
+            )
+            return r.stdout or ""
+        except Exception as e:
+            log.warning("ssh exec failed: %s", e)
+            return ""
+
+    def health(self, timeout: float = 8.0) -> bool:
+        """经隧道自服务器侧回探本机 control 端口，端到端功能性检查。"""
+        out = self._ssh(
+            f"curl -s --connect-timeout 3 --max-time 5 "
+            f"http://127.0.0.1:{self.port}/health 2>/dev/null",
+            timeout,
+        )
+        return "ok" in out
+
+    def release_remote_port(self):
+        """释放服务器侧残留端口，避免 stale sshd 占用。"""
+        self._ssh(
+            f"fuser -k {self.port}/tcp 2>/dev/null; sleep 1",
+            timeout=10.0,
+        )
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        self.stop()
+        # 不可加 ClearAllForwardings=yes：它会连同本命令行 -R 与 config
+        # 的 RemoteForward 一并清除，导致隧道无端口映射、用户转发丢失。
+        # ExitOnForwardFailure 必须为 no：config 的 RemoteForward 目标端口
+        # 若被占用会绑定失败，yes 将使整条 ssh 退出而误杀 -R 隧道；
+        # 本端口的可用性由 ensure()->health() 端到端验证兜底。
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=no",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "TCPKeepAlive=yes",
+            "-n", "-N",
+            "-R", f"{self.port}:127.0.0.1:{self.port}",
+            self.host,
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=self._no_window_flag(),
+        )
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
+
+    def ensure(self, attempts: int = 5, delay: float = 2.0) -> bool:
+        """启动时一次性自愈：通则直接用，不通则释放+重建+轮询验证。"""
+        if self.health():
+            log.info("SSH tunnel verified functional.")
+            return True
+        log.info("SSH tunnel not functional or absent, rebuilding...")
+        self.release_remote_port()
+        self.start()
+        log.info("SSH tunnel starting...")
+        for i in range(1, attempts + 1):
+            time.sleep(delay)
+            if not self.alive():
+                log.warning("SSH tunnel process exited unexpectedly.")
+                return False
+            if self.health():
+                log.info(
+                    "SSH tunnel established and verified (attempt %d).",
+                    i,
+                )
+                return True
+        log.warning(
+            "SSH tunnel could not be verified after %ds.",
+            attempts * delay,
+        )
+        log.warning("Remote control from server will likely fail.")
+        log.warning("Manual check:")
+        log.warning(
+            '  ssh %s "curl -s http://127.0.0.1:%d/health"',
+            self.host,
+            self.port,
+        )
+        log.warning(
+            '  ssh %s "ss -tlnp | grep %d"',
+            self.host,
+            self.port,
+        )
+        return False
+
+
 # ───────────────────────── RelayServer ─────────────────────────
+
+
 class RelayServer:
     def __init__(
         self,
@@ -146,6 +313,7 @@ class RelayServer:
         self.out_dir = Path(out_dir)
         self.flush_every = max(1, flush_every)
         self.out_dir.mkdir(parents=True, exist_ok=True)
+
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", local_port))
         self.sock.settimeout(1.0)
@@ -154,6 +322,7 @@ class RelayServer:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 * 1024 * 1024)
         except OSError as e:
             log.warning("Socket buf: %s", e)
+
         self.esp32_addr = None
         self.expected_page = 0
         self.pending_pages = {}
@@ -187,9 +356,11 @@ class RelayServer:
         self.running = False
         self._last_drop = 0
         self._await_stream_sync = False
+
         # 当设备 NTP 未同步时，base_abs_time_us 可能是设备启动后的单调时间。
         # 此时用 PC 当前时间建立偏移，避免 CSV 时间戳全部为 1970 年。
         self.monotonic_offset_us = None
+
         # 采集窗口与时间戳保护。
         self.file_start_us = 0
         self.capture_start_us = None
@@ -199,7 +370,17 @@ class RelayServer:
         self.repaired_timestamp_count = 0
         self.last_good_step_us = 0
 
+        # 最近一次收到设备任何有效响应（遥测包或 meta）的时刻。
+        # 用于在日志中表征"设备已沉默多久"。
+        self.last_any_response = 0.0
+        # 发出注册包后是否在等待设备 meta 回应（重连状态机核心标志）：
+        #   True  = 已发 register 但设备未回应，疑似离线，按 RE_REGISTER_INTERVAL_S 快速重试；
+        #   False = 设备已确认在线（收到 meta/数据），按 IDLE_REPROBE_INTERVAL_S 长间隔再确认。
+        # 设备空闲时不主动发报文，故不能以短周期持续注册，否则形成稳态刷屏。
+        self.awaiting_register_ack = False
+
     # ───────────────────────── ESP32 通信 ─────────────────────────
+
     def resolve_esp32(self):
         ip = self.esp32_ip_override or resolve_esp32_host(
             self.esp32_host,
@@ -250,8 +431,15 @@ class RelayServer:
             self.sock.sendto(pkt, self.esp32_addr)
         except OSError as e:
             log.warning("STREAM CMD fail: %s", e)
+        # 控制命令会触发设备二次 meta，其 next_page 可能回退；
+        # 置位后由下一数据包以自身 page_id 重新对齐，避免重复 / 陈旧 ingest。
+        self._await_stream_sync = True
+        # 已发出注册，进入等待回应状态：设备在线则很快回 meta 并清除该标志；
+        # 设备离线则按 RE_REGISTER_INTERVAL_S 快速重试探测。
+        self.awaiting_register_ack = True
 
     # ───────────────────────── HTTP 控制 ─────────────────────────
+
     def start_control_server(self):
         handler = make_control_handler(self)
         self.httpd = ThreadingHTTPServer(
@@ -270,6 +458,7 @@ class RelayServer:
         )
 
     # ───────────────────────── 录制控制 ─────────────────────────
+
     def start_recording(self, payload: dict):
         with self.lock:
             if self.recording:
@@ -316,21 +505,25 @@ class RelayServer:
             return self._upload_latest_locked(payload)
 
     # ───────────────────────── 文件管理 ─────────────────────────
+
     def _open_trace_file(self, label: str):
         ts = datetime.now(timezone.utc)
         safe_label = "".join(
             c if c.isalnum() or c in ("-", "_") else "_"
             for c in str(label or "trace")
         )[:32] or "trace"
+
         if self.compression == "gzip":
             ext = ".csv.gz"
         elif self.compression == "xz":
             ext = ".csv.xz"
         else:
             ext = ".csv"
+
         self.current_file = self.out_dir / (
             f"power_trace_{ts:%Y%m%d_%H%M%S}_{safe_label}{ext}"
         )
+
         if self.compression == "gzip":
             self.fileobj = gzip.open(
                 self.current_file,
@@ -355,6 +548,7 @@ class RelayServer:
                 newline="",
                 encoding="utf-8",
             )
+
         self.csv_writer = csv.DictWriter(
             self.fileobj,
             fieldnames=CSV_FIELDS,
@@ -438,6 +632,7 @@ class RelayServer:
         }
 
     # ───────────────────────── 采集窗口 ─────────────────────────
+
     def _begin_capture_window(self):
         """标记 capture 开始，拒绝此前的旧缓冲样本。"""
         self.capture_start_us = int(
@@ -457,6 +652,7 @@ class RelayServer:
         log.info("Capture window end: %d", self.capture_end_us)
 
     # ───────────────────────── 状态 / 刷盘 ─────────────────────────
+
     def status(self):
         with self.lock:
             return {
@@ -506,6 +702,7 @@ class RelayServer:
             self._flush_locked()
 
     # ───────────────────────── 数据包处理 ─────────────────────────
+
     def handle_data_packet(self, data: bytes, addr):
         parsed = parse_header(data)
         if parsed is None:
@@ -516,9 +713,14 @@ class RelayServer:
         expected_len = HEADER_LEN + sample_count * SAMPLE_BYTES
         if len(data) < expected_len:
             return
+
         self.client_addr = addr
         self.esp32_addr = addr
+        self.last_any_response = time.time()
+        # 收到遥测数据即确认设备在线，清除等待回应标志。
+        self.awaiting_register_ack = False
         samples = data[HEADER_LEN:expected_len]
+
         with self.lock:
             # 首包同步。
             if self.last_page_id is None or self._await_stream_sync:
@@ -532,6 +734,7 @@ class RelayServer:
             if page_id < self.expected_page:
                 self.send_ctrl(CMD_ACK, page_id, addr)
                 return
+
             # 乱序页。
             if page_id > self.expected_page:
                 if len(self.pending_pages) < 256:
@@ -541,16 +744,19 @@ class RelayServer:
                     self.send_ctrl(CMD_NACK, self.expected_page, addr)
                     self.last_nack_time = now
                 return
+
             # 期望页。
             self.expected_page = page_id + 1
             self._ingest_samples(samples, base_time_us)
             self.send_ctrl(CMD_ACK, page_id, addr)
+
             # 连续处理已缓存的后续页。
             while self.expected_page in self.pending_pages:
                 b, s = self.pending_pages.pop(self.expected_page)
                 self.expected_page += 1
                 self._ingest_samples(s, b)
                 self.send_ctrl(CMD_ACK, self.expected_page - 1, addr)
+
             self.pages_since_flush += 1
             if self.pages_since_flush >= self.flush_every:
                 self._flush_locked()
@@ -570,6 +776,7 @@ class RelayServer:
             self._flush_locked()
 
     # ───────────────────────── 样本解析 ─────────────────────────
+
     def _samples_to_rows(self, samples, base_time_us: int):
         """固件新版编码：
             sample_timestamp_us = base_abs_time_us + delta_time_10us * 10
@@ -586,6 +793,7 @@ class RelayServer:
             iterator = struct.iter_unpack(SAMPLE_FMT, samples[:usable])
         else:
             iterator = samples
+
         # 设备 NTP 未同步时，用 PC 当前时间建立偏移。
         if base_time_us < MONOTONIC_BASE_THRESHOLD_US:
             if self.monotonic_offset_us is None:
@@ -595,16 +803,19 @@ class RelayServer:
                     "Device time looks monotonic, using PC offset %d us",
                     self.monotonic_offset_us,
                 )
+
         effective_base = int(base_time_us) + int(self.monotonic_offset_us or 0)
         page_last_us = -1
         page_step_us = self.last_good_step_us
         capture_start = self.capture_start_us
         capture_end = self.capture_end_us
         file_start = self.file_start_us
+
         for item in iterator:
             # 线上格式：voltage_mv, current_ua, reserved, delta_time_10us
             voltage_mv, current_ua, _reserved, offset_10us = item
             abs_us = effective_base + int(offset_10us) * 10
+
             # ── capture 窗口过滤 ──
             if capture_start is not None:
                 if abs_us < int(capture_start) - CAPTURE_PRE_ROLL_US:
@@ -614,11 +825,13 @@ class RelayServer:
                 if abs_us > int(capture_end) + CAPTURE_POST_ROLL_US:
                     self.future_drop_count += 1
                     continue
+
             # ── 无显式 capture start 时，用文件起始时间防护旧缓冲 ──
             if capture_start is None and file_start > 0:
                 if abs_us < file_start - STALE_PAST_LIMIT_US:
                     self.stale_drop_count += 1
                     continue
+
             # ── 页内时间戳溢出 / 非单调修复 ──
             if page_last_us > 0 and abs_us <= page_last_us:
                 if page_step_us <= 0:
@@ -631,12 +844,16 @@ class RelayServer:
                     if step > 0:
                         page_step_us = step
                         self.last_good_step_us = step
+
             page_last_us = abs_us
+
             voltage_mv = int(voltage_mv)
             current_ua = int(current_ua)
             power_uw = voltage_mv * current_ua / 1000.0
+
             dt = datetime.fromtimestamp(abs_us / 1_000_000.0, tz=timezone.utc)
             ts = dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{dt.microsecond:06d}"
+
             rows.append({
                 "timestamp": ts,
                 "timestamp_us": abs_us,
@@ -644,9 +861,11 @@ class RelayServer:
                 "current_ua": current_ua,
                 "power_uw": round(power_uw, 3),
             })
+
         return rows
 
     # ───────────────────────── Meta ─────────────────────────
+
     def _apply_meta(self, meta: dict):
         with self.lock:
             self.meta = meta
@@ -658,11 +877,14 @@ class RelayServer:
         log.info("Meta: %s", json.dumps(meta, ensure_ascii=False))
 
     # ───────────────────────── 主循环 ─────────────────────────
+
     def run(self):
         self.running = True
         if self.record_on_start:
             self.start_recording({"label": "auto"})
+
         log.info("UDP relay listening on %s", self.sock.getsockname())
+
         try:
             while self.running:
                 try:
@@ -672,6 +894,7 @@ class RelayServer:
                 except OSError:
                     log.exception("UDP recv failed")
                     break
+
                 if data:
                     if data[0] == MAGIC_DATA:
                         self.handle_data_packet(data, addr)
@@ -682,12 +905,36 @@ class RelayServer:
                                 self._apply_meta(meta)
                                 self.client_addr = addr
                                 self.esp32_addr = addr
+                                self.last_any_response = time.time()
+                                # 设备回应了 register，确认在线，停止快速重试。
+                                self.awaiting_register_ack = False
                         except Exception:
                             pass
-                # 未拿到 meta 前周期性注册。
+
+                # 周期性注册 / 重注册（状态机）：
+                # 1. 未拿到 meta（首次握手）：每秒补发 register。
+                # 2. 已发 register 但设备未回应（awaiting_register_ack，疑似离线）：
+                #    按 RE_REGISTER_INTERVAL_S 快速重试，直至设备回 meta；
+                #    设备重启 / 断网恢复后即在此分支自动重连。
+                # 3. 设备已确认在线：按 IDLE_REPROBE_INTERVAL_S 长间隔空闲再确认。
+                #    设备空闲时不主动发任何报文，若以短周期持续注册会形成
+                #    "注册→meta→注册"稳态刷屏；长间隔既保活会话（< 设备 60s 超时）、
+                #    保留离线自动探测能力，又避免空闲刷屏。
                 now = time.time()
-                if self.meta is None and now - self.last_register_sent > 1.0:
+                if self.meta is None:
+                    if now - self.last_register_sent > 1.0:
+                        self.send_register()
+                elif self.awaiting_register_ack:
+                    if now - self.last_register_sent > RE_REGISTER_INTERVAL_S:
+                        log.info(
+                            "No response for %.1fs, re-registering ESP32",
+                            now - self.last_any_response,
+                        )
+                        self.send_register()
+                elif now - self.last_register_sent > IDLE_REPROBE_INTERVAL_S:
                     self.send_register()
+                    self.awaiting_register_ack = True
+
         except KeyboardInterrupt:
             log.info("Interrupted, flushing...")
         finally:
@@ -700,6 +947,7 @@ class RelayServer:
 
 
 # ───────────────────────── HTTP Handler ─────────────────────────
+
 def make_control_handler(server: RelayServer):
     class ControlHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -754,6 +1002,7 @@ def make_control_handler(server: RelayServer):
 
 
 # ───────────────────────── main ─────────────────────────
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--esp32-host", default="powermon.local")
@@ -773,7 +1022,11 @@ def main():
     )
     ap.add_argument("--compress-level", type=int, default=6)
     ap.add_argument("--record-on-start", action="store_true")
+    # 反向 SSH 隧道宿主别名（如 AI）。提供则于本进程内建立并管理隧道，
+    # 退出时自动清理；留空则不启用隧道（纯本地中转，最简形态）。
+    ap.add_argument("--ssh-tunnel-host", default="")
     args = ap.parse_args()
+
     server = RelayServer(
         esp32_host=args.esp32_host,
         esp32_port=args.esp32_port,
@@ -789,10 +1042,21 @@ def main():
         compress_level=args.compress_level,
         record_on_start=args.record_on_start,
     )
+    # 先起 HTTP 控制服务器，使隧道健康检查回探本机端口时有服务可命中。
     server.start_control_server()
-    server.run()
+
+    # 反向隧道：生命周期绑定本进程，隐藏运行，Ctrl+C 即清理。
+    tunnel = None
+    if args.ssh_tunnel_host:
+        tunnel = SshTunnel(args.ssh_tunnel_host, args.control_port)
+        tunnel.ensure()
+
+    try:
+        server.run()
+    finally:
+        if tunnel is not None:
+            tunnel.stop()
 
 
 if __name__ == "__main__":
     main()
-
